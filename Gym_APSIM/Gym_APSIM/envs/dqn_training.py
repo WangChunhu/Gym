@@ -41,15 +41,22 @@ def main():
     if 'all' in args.reward_func:
         # Create list of various reward functions
         args.reward_func = list(REWARD_WEIGHTS.keys())
+    model = None
+    apsim = None
+    reward_func = None
+    normalized_env = None
+    # get the absolute path to the directory where this script is located
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    # This goes up one level from 'envs' to 'Gym_APSIM' and then into 'logging'
+    tb_log_save_path = os.path.join(script_dir, "..", "logging", "tb_logs")
+    pkl_save_path = os.path.join(script_dir, "..", "logging", "normalization_stats")
+    model_save_path = os.path.join(script_dir, "..", "logging", "models")
+    os.makedirs(pkl_save_path, exist_ok=True)
+    os.makedirs(model_save_path, exist_ok=True)
+
     try:
         # For each reward function perform the following
         for reward_func in args.reward_func:
-            # get the absolute path to the directory where this script is located
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-
-            # This goes up one level from 'envs' to 'Gym_APSIM' and then into 'logging'
-            tb_log_save_path = os.path.join(script_dir, "..", "logging", "tb_logs")
-
             # Run utils.py function to start_apsim
             apsim = start_apsim(APSIM_DIR)
             socket = apsim['apsim_socket']
@@ -60,11 +67,12 @@ def main():
             # Initializing environment, defining model, training the model, and resetting the environment
             env = gym.make("GymAPSIM-v0/Gym_APSIM-v0", render_mode=None, func_weights=weights, APSIM_Socket=socket)
             # 加限制
-            env = FertilizationRestrictions(env) # 所以目前一季内的施氮量和施氮时间是不限制的 (具体查看: filter_wrappers.py)
+            env = FertilizationRestrictions(env) # 施肥次数和施肥时间窗口限制 (具体查看: filter_wrappers.py)
             env = Monitor(env, f"{tb_log_save_path}/monitor")
-            
+
             vectorized = DummyVecEnv([lambda: env])
-            normalized_env = VecNormalize(vectorized)
+            # 奖励归一化使用的折扣因子要与 DQN 的 gamma 一致
+            normalized_env = VecNormalize(vectorized, gamma=GAMMA)
 
             model = DQN(
                 "MlpPolicy", 
@@ -88,20 +96,27 @@ def main():
             log_name = CROP_MODEL + "-DQN-" + reward_func
             print("开始学习: ")
             model.learn(total_timesteps=(NUM_EPISODES*TIMESTEPS_PER_SIMULATION), log_interval=10, progress_bar=True, callback=EpisodeRewardCallback(), tb_log_name=log_name)
-            
+
             # Cleaning up after model training, printing logs
             terminate_apsim(apsim)
+            apsim = None
             model._dump_logs()
-            
-            pkl_save_path = os.path.join(script_dir, "..", "logging", "normalization_stats")
-            model_save_path = os.path.join(script_dir, "..", "logging", "models")
+
             # Save our trained model
             today = date.today()
             normalized_env.save(f"{pkl_save_path}/normalized_stats:{CROP_MODEL}:{reward_func}:{today}.pkl")
             model.save(f"{model_save_path}/DQN-{CROP_MODEL}-GymAPSIM-{reward_func}-{NUM_EPISODES}eps:{today}")
+            model = None
 
     except KeyboardInterrupt:
-        model.save(f"../logging/models/DQN-{CROP_MODEL}-GymAPSIM-{reward_func}-interrupted")
+        # 中断时同时保存模型和归一化统计 (评估时两者都需要)
+        if model is not None:
+            model.save(f"{model_save_path}/DQN-{CROP_MODEL}-GymAPSIM-{reward_func}-interrupted")
+            normalized_env.save(f"{pkl_save_path}/normalized_stats:{CROP_MODEL}:{reward_func}:interrupted.pkl")
+    finally:
+        # 无论正常结束、中断还是报错, 都关闭 APSIM 进程
+        if apsim is not None:
+            terminate_apsim(apsim)
 
 if __name__ == '__main__':
     main()

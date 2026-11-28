@@ -1,43 +1,62 @@
 # FIXME: Add proper minimum and maximum values to their corresponding arrays
-# FIXME: Add current fertilizations value to info for consistency 
 import gymnasium as gym
+import msgpack
 import numpy as np
 
 from gymnasium import spaces
 
-from Gym_APSIM.envs.utils import *
+from Gym_APSIM.envs.utils import send_command
 from Gym_APSIM.envs.config import *
-from Gym_APSIM.envs.dqn_training import *
+
+# 以列表形式返回、占 7 个位置的状态变量
+LAYERED_KEYS = ('sw', 'NO3', 'ocarbon')
+N_LAYERS = 7
+
+
+def _new_info():
+    return {
+        "yield"             : 0,
+        "nitrogen_input"    : 0,
+        "irrigation"        : 0,
+        "nitrogen_leaching" : 0,
+        "cumulative_yield"  : 0,
+        "fert_applied"      : 0,  # 本步实际施氮量 (经过 FertilizationRestrictions 之后)
+        "irrig_applied"     : 0,  # 本步实际灌溉量
+    }
+
+
 class GymAPSIMEnv(gym.Env):
     metadata = {"render_modes": ["none"], "render_fps": 1}
 
     def __init__(self, render_mode=None, **kwargs):
-        # Calling constructor of the superclass
         super().__init__()
 
         self.weights = kwargs.get("func_weights")
         self.socket = kwargs.get("APSIM_Socket")
-        self.current_fertilizations = 0 # 当前施肥次数
+        self.current_fertilizations = 0 # 当前季施肥次数
         self.day_of_year = 0 # 当前日序数
-        
-        self.info = {            
-                "yield"             : 0,
-                "nitrogen_input"    : 0,
-                "irrigation"        : 0,
-                "nitrogen_leaching" : 0,
-                "cumulative_yield"  : 0,
-            }
+        self.crop_dead = False # 上一步作物是否已死亡
+        self.last_state = np.zeros(STATE_DIM, dtype=np.float32)
+        self.info = _new_info()
 
         # Defining the discrete action space of different possible actions as defined in config file
         self.action_space = spaces.Discrete(ACTION_DIM)
 
-        # Defining arrays to store the minimum and maximum values for each state variable, then defining the observation space as a vector of size STATE_SPACE
         min_var_values = np.full(STATE_DIM, -np.inf, dtype=np.float32)
         max_var_values = np.full(STATE_DIM, np.inf, dtype=np.float32)
-
         self.observation_space = spaces.Box(low=min_var_values, high=max_var_values, shape=(STATE_DIM,), dtype=np.float32)
-    
-    def retrieve_state(self, socket):
+
+    # 发送一个 get 请求并返回解码后的值 (APSIM 必须处于 paused 状态)
+    def _get(self, key):
+        send_command(self.socket, "get", [QUERY[key]])
+        return msgpack.unpackb(self.socket.recv())
+
+    # 发送一个 do 请求并读取回复
+    def _do(self, args):
+        send_command(self.socket, "do", args)
+        self.socket.recv()
+
+    def retrieve_state(self, socket=None):
         msg = self.socket.recv_string()
 
         if msg == "paused": # reach the end of one day
@@ -46,8 +65,14 @@ class GymAPSIMEnv(gym.Env):
 
             # retrieve state according to specified state space
             for key in STATE_SPACE:
-                send_command(socket, "get", [QUERY[key]])
-                reply = msgpack.unpackb(socket.recv())
+                reply = self._get(key)
+
+                if key in LAYERED_KEYS:
+                    if len(reply) < N_LAYERS:
+                        raise ValueError(f"{QUERY[key]} 只有 {len(reply)} 层, 状态空间需要至少 {N_LAYERS} 层")
+                    state[index:index + N_LAYERS] = reply[:N_LAYERS]
+                    index += N_LAYERS
+                    continue
 
                 if key == 'nstres' or key == 'swfac':
                     reply = 1 - reply
@@ -59,154 +84,111 @@ class GymAPSIMEnv(gym.Env):
                     reply = 10 * reply # g/m2 -> kg/ha
                 if key == 'vstage' and np.isinf(reply):
                     reply = -1
-                # This can be made more streamlined
-                # If reply type is a list iterate over the list
-                if key == 'sw' or key == 'NO3' or key == 'ocarbon':
-                    i = 0
-                    while i < 7:
-                        state[index] = reply[i]
-                        index += 1
-                        i += 1
-                    continue
 
                 state[index] = reply
                 index += 1
             return state
         elif msg == "finished": # simulation ended
-            send_command(socket, "ok")
+            send_command(self.socket, "ok")
             return None
         else:
-            raise Exception("Failed to retrieve state")
-
+            raise RuntimeError(f"Failed to retrieve state, received {msg!r}")
 
     def reset(self, seed=None, options=None, **kwargs):
-        # Retrieve message from socket
-        try:
-            msg = self.socket.recv_string()
-        finally:
-            # If the response received was connect, respond with ok
-            if msg == "connect":
-                send_command(self.socket, "ok")
-            else:
-                raise Exception("Failed to receive connect request")
+        super().reset(seed=seed)
 
-            # Retreive initial state and return
-            self.info = {            
-                "yield"             : 0,
-                "nitrogen_input"    : 0,
-                "irrigation"        : 0,
-                "nitrogen_leaching" : 0,
-                "cumulative_yield"  : 0,
-            }
+        # APSIM 每次开始一个新模拟时会发送 connect
+        msg = self.socket.recv_string()
+        if msg != "connect":
+            raise RuntimeError(f"Failed to receive connect request, received {msg!r}")
+        send_command(self.socket, "ok")
 
-            self.day_of_year = 0
-            self.current_fertilizations = 0
-            state = self.retrieve_state(self.socket)
-            
-            return state, self.info
-    
+        self.info = _new_info()
+        self.current_fertilizations = 0
+        self.crop_dead = False
+
+        state = self.retrieve_state()
+        if state is None:
+            raise RuntimeError("Simulation finished immediately after connect")
+
+        # 查询真实日序数, 供 FertilizationRestrictions 判断第一步的施肥窗口
+        self.day_of_year = self._get('day')
+        self.last_state = state
+
+        return state, dict(self.info)
+
     def step(self, action):
         w1, w2, w3, w4 = self.weights
 
-        # If our agent includes irrigation in its action space
         if INC_IRRIGATION == True:
-            # fertilization
-            send_command(self.socket, "do", ["addFertiliser", "amount", ACTIONS_W_IRRIGATION[action][0], "type", "NO3n"])
-            _ = self.socket.recv()
-
-            # If non-zero amount of fertilizer is applied, update local variable
-            if ACTIONS_W_IRRIGATION[action][0] != 0:
-                self.current_fertilizations += 1
-            
-            # irrigation
-            send_command(self.socket, "do", ["applyIrrigation", "amount", ACTIONS_W_IRRIGATION[action][1]])
-            _ = self.socket.recv()
-
-            # Logging actions taken to track resource usage
-            self.info["nitrogen_input"] += ACTIONS_W_IRRIGATION[action][0]
-            self.info["irrigation"] += ACTIONS_W_IRRIGATION[action][1]
-        
-        # If irrigation is not included in our agent actions space
+            fert, irrig = ACTIONS_W_IRRIGATION[action]
         else:
-            # fertilization
-            send_command(self.socket, "do", ["addFertiliser", "amount", ACTIONS_NO_IRRIGATION[action], "type", "NO3n"])
-            _ = self.socket.recv()
+            fert, irrig = ACTIONS_NO_IRRIGATION[action], 0
 
-            if ACTIONS_NO_IRRIGATION[action] != 0:
-                self.current_fertilizations += 1
+        # fertilization
+        self._do(["addFertiliser", "amount", fert, "type", "NO3n"])
+        if fert != 0:
+            self.current_fertilizations += 1
 
-            self.info["nitrogen_input"] += ACTIONS_NO_IRRIGATION[action]
+        # irrigation
+        if INC_IRRIGATION == True:
+            self._do(["applyIrrigation", "amount", irrig])
+
+        # Logging actions taken to track resource usage
+        self.info["nitrogen_input"] += fert
+        self.info["irrigation"] += irrig
+        self.info["fert_applied"] = fert
+        self.info["irrig_applied"] = irrig
 
         # get next state and reset necessary variables
         send_command(self.socket, "resume")
 
-        next_state = self.retrieve_state(self.socket)
+        next_state = self.retrieve_state()
         reward = 0
         terminated, truncated = False, False
         self.info['yield'] = 0
 
         # simulation has not yet ended
         if next_state is not None:
-            send_command(self.socket, "get", [QUERY["day"]])
-            self.day_of_year = msgpack.unpackb(self.socket.recv())
+            self.day_of_year = self._get('day')
 
             # calculate reward function in https://www.ijcai.org/proceedings/2023/0691.pdf
-            send_command(self.socket, "get", [QUERY['tleach']])
-            N_l = msgpack.unpackb(self.socket.recv())
-
+            N_l = self._get('tleach')
             self.info["nitrogen_leaching"] += N_l
 
-            
-            # calculate reward
-            if INC_IRRIGATION == True:
-                reward = - w2 * ACTIONS_W_IRRIGATION[action][0]\
-                        - w3 * ACTIONS_W_IRRIGATION[action][1]\
-                        - w4 * N_l
-            else:
-                reward = - w2 * ACTIONS_NO_IRRIGATION[action]\
-                        - w3 * 0\
-                        - w4 * N_l
+            reward = - w2 * fert - w3 * irrig - w4 * N_l
 
-            # get readiness for harvesting
-            send_command(self.socket, "get", [QUERY['ready']])
-            ready = msgpack.unpackb(self.socket.recv())
+            ready = self._get('ready')       # readiness for harvesting
+            is_alive = self._get('isAlive')  # whether crop is alive
+            das = self._get('das')           # days after sowing
 
-            # check whether crop is alive
-            send_command(self.socket, "get", [QUERY['isAlive']])
-            is_alive = msgpack.unpackb(self.socket.recv())
-
-            # get the number of days after sowing
-            send_command(self.socket, "get", [QUERY['das']])
-            das = msgpack.unpackb(self.socket.recv())
-            
-            if ready: # ready to be harvested
-                # get grain weight and log our yield
-                send_command(self.socket, "get", [QUERY['weight']])
-                crop_yield = msgpack.unpackb(self.socket.recv()) * 10
-                self.info['yield'] = crop_yield # g/m2 -> kg/ha
-                self.info["cumulative_yield"] += crop_yield # g/m2 -> kg/ha
-
-                # harvest
-                send_command(self.socket, "do", ["harvestCrop", "cropName", CROP_MODEL])
-                _ = self.socket.recv()
-
-                # After harvesting our crop, we can reset the amount of alotted fertilizations
+            # 作物死亡 = 本季结束: 重置施肥次数, 否则计数会带到下一季, 导致下一季无法施肥
+            # 只在"存活 -> 死亡"那一天重置一次, 避免死亡后每天都能重新施肥
+            crop_dead = das > 0 and not is_alive
+            if crop_dead and not self.crop_dead:
                 self.current_fertilizations = 0
+            self.crop_dead = crop_dead
 
-                # calculate reward
+            if ready: # ready to be harvested
+                crop_yield = self._get('weight') * 10 # g/m2 -> kg/ha
+                self.info['yield'] = crop_yield
+                self.info["cumulative_yield"] += crop_yield
+
+                # harvest. "do" 命令在暂停状态下直接执行, 不需要额外 resume
+                self._do(["harvestCrop", "cropName", CROP_MODEL])
+
+                self.current_fertilizations = 0
                 reward += w1 * self.info['yield']
 
-                send_command(self.socket, 'resume')
-                _ = self.socket.recv()
-            elif das > 0 and not is_alive: # crop is dead
-                truncated = True
-            
+            # 作物死亡时不截断回合: 多年模拟仍在继续, 死亡已通过"没有产量奖励"体现。
+            # 在这里截断会让 reset() 在 APSIM 未结束时等待 connect, 导致 ZMQ 状态错误。
+
+            self.last_state = next_state
         else: # simulation ended by itself
-            next_state = [0] * STATE_DIM
+            next_state = self.last_state.copy()
             terminated = True
-        
-        return next_state, reward, terminated, truncated, self.info
-    
+
+        return next_state, reward, terminated, truncated, dict(self.info)
+
     def render(self):
-            pass
-        
+        pass

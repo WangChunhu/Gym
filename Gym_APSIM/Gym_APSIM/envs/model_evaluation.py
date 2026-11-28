@@ -28,30 +28,26 @@ def parse_args():
     return args
 
 def log_state(state):
+    # state: 未归一化的一维观测向量。sw/NO3/ocarbon 各占 7 个位置, 用独立的 offset 计数
     state_dictionary = {}
-    for i, key in enumerate(STATE_SPACE):
+    offset = 0
+    for key in STATE_SPACE:
         if key == 'sw' or key == 'NO3' or key == 'ocarbon':
-            count = 0
-            array = []
-            while count < 7:
-                array.append(state[0][i + count])
-                count += 1
-            state_dictionary[LOG_QUERIES[key]] = array
+            state_dictionary[LOG_QUERIES[key]] = [state[offset + k] for k in range(7)]
+            offset += 7
         else:
-            state_dictionary[LOG_QUERIES[key]] = state[0][i]
+            state_dictionary[LOG_QUERIES[key]] = state[offset]
+            offset += 1
     
     return state_dictionary
 
-def log_action(day, action):
+def log_action(day, fert, irrig):
+    # 记录实际执行的动作 (经过 FertilizationRestrictions 之后), 而不是模型输出的原始动作
     action_dictionary = {}
     action_dictionary["Day"] = day
-
+    action_dictionary["fertilizer_input"] = fert
     if INC_IRRIGATION == True:
-        action_dictionary["fertilizer_input"] = ACTIONS_W_IRRIGATION[action][0]
-        action_dictionary["water_irrigation"] = ACTIONS_W_IRRIGATION[action][1]    
-
-    else:
-        action_dictionary["fertilizer_input"] = ACTIONS_NO_IRRIGATION[action]  
+        action_dictionary["water_irrigation"] = irrig
 
     return action_dictionary
 
@@ -109,33 +105,29 @@ def main():
 
     total_reward = 0
 
-    # Retreiving initial state of model
-    state = normalized_env.reset()
+    # 直接与未向量化的 env 交互: VecEnv 在回合结束时会自动 reset() 并阻塞等待下一个 connect。
+    # 观测用训练时保存的统计量手动归一化。
+    state, info = env.reset()
 
     terminated = truncated = False
     # APSIM Simulation Loop
     while not(terminated or truncated):
 
         # Getting the next action prediction from the model given current state
-        action, _states = model.predict(state, deterministic=True)
+        action, _states = model.predict(normalized_env.normalize_obs(state), deterministic=True)
 
         # Retreving next state, reward, and model info from environment step
-        next_state, reward, terminated, info = normalized_env.step(action)
+        next_state, reward, terminated, truncated, info = env.step(int(action))
+
+        # 记录"做动作时"的状态和实际执行的动作, 两者在同一天
+        state_log.append(log_state(state))
+        action_log.append(log_action(state[0], info["fert_applied"], info["irrig_applied"]))
 
         # Updating our state and total reward
         state = next_state
         total_reward += reward
 
-        # Client side termination of the APSIM simulation
-        if terminated:
-            print("Evaluation finished")
-            break
-        
-        if truncated:
-            break
-
-        state_log.append(log_state(normalized_env.get_original_obs()))
-        action_log.append(log_action(normalized_env.get_original_obs()[0][0], action[0]))
+    print("Evaluation finished")
 
     # Saving the rewards from the simulation
     all_rewards.append(total_reward)
@@ -145,10 +137,10 @@ def main():
     save_action_log(action_log)
 
     print(experiments)
-    print("Cumulative Yield: ", info[0]["cumulative_yield"])
-    print("N Input: ", info[0]["nitrogen_input"])
-    print("Irrigation: ", info[0]["irrigation"])
-    print("N Leaching: ", info[0]["nitrogen_leaching"])
+    print("Cumulative Yield: ", info["cumulative_yield"])
+    print("N Input: ", info["nitrogen_input"])
+    print("Irrigation: ", info["irrigation"])
+    print("N Leaching: ", info["nitrogen_leaching"])
 
     # Closing our socket with APSIM
     terminate_apsim(apsim)

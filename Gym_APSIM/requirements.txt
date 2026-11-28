@@ -1,4 +1,4 @@
-gym==0.26.2
+gymnasium==0.29.1
 matplotlib==3.8.0
 matplotlib-inline==0.1.6
 msgpack==1.0.7

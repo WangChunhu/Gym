@@ -11,13 +11,13 @@ class FertilizationRestrictions(gym.ActionWrapper):
         # If we've reached our max fertilizations value, DO NOT FERTILIZE
         if self.env.get_wrapper_attr("current_fertilizations") >= MAX_FERTILIZATIONS: # env.get_wrapper_attr: 提取gym_apsim_env.py中GymAPSIMEnv类的属性
             if INC_IRRIGATION:
-                return action % 5
+                return action % N_IRRIG_LEVELS
             else:
                 return 0
         # If the day of the year is more than thirty days before or after the sowing date, DO NOT FERTILIZE
         if abs(self.env.get_wrapper_attr("day_of_year") - int(SOWING_DATE.strftime("%j"))) > 30:
             if INC_IRRIGATION:
-                return action % 5
+                return action % N_IRRIG_LEVELS
             else:
                 return 0
         

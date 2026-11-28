@@ -21,8 +21,11 @@ STATE_SPACE = ['dap', 'cumsumfert', 'cumirrig', 'dtt', 'vstage', 'pstage', 'pltp
                'tmax', 'tmin', 'srad', 'nstres', 'swfac', 'tleach', 'grnwt', 'tnox', 'trnu', 'xlai', 'topwt', 'es', 'runoff', 'rtdep', 'sw', 'ocarbon']
 
 # action space defined for including irrigation as well as excluding
-ACTIONS_W_IRRIGATION = [(40*i,6*j) for i in range(6) for j in range(5)]
-ACTIONS_NO_IRRIGATION = [(40*i) for i in range(6)]
+N_FERT_LEVELS = 6  # 施氮档位数: 0, 40, ..., 200 kg N/ha
+N_IRRIG_LEVELS = 5  # 灌溉档位数: 0, 6, ..., 24 mm
+# 动作编号 = i * N_IRRIG_LEVELS + j  (i: 施氮档位, j: 灌溉档位)
+ACTIONS_W_IRRIGATION = [(40*i,6*j) for i in range(N_FERT_LEVELS) for j in range(N_IRRIG_LEVELS)]
+ACTIONS_NO_IRRIGATION = [(40*i) for i in range(N_FERT_LEVELS)]
 INC_IRRIGATION = True
 MAX_FERTILIZATIONS = 2
 
@@ -112,7 +115,7 @@ STATE_UNITS = {
     "Fw" : "?",
     "N Leaching" : "kg/ha",
     "Grain Weight" : "kg/ha",
-    "Dentrification" : "?",
+    "Denitrification" : "?",
     "N Uptake" : "kg/ha",
     "Leaf Area Index" : "m^2/m^2",
     "Above Ground Mass" : "kg/ha",
